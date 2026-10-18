@@ -93,7 +93,6 @@ struct _RingTextChannelPrivate
   char *imsi;
 
   GQueue sending[1];
-  GHashTable *incoming_tokens;
 
   unsigned sms_flash:1;         /* c.n.T.Channel.Interface.SMS.Flash */
   unsigned :0;
@@ -104,27 +103,6 @@ struct _RingTextChannelPrivate
 
 static void ring_text_base_channel_class_init (RingTextChannelClass *klass);
 static void ring_text_channel_close (TpBaseChannel *base);
-static ModemSMSService *ring_text_channel_get_sms_service (RingTextChannel *self);
-
-static void ring_text_channel_pending_removed (RingTextChannel *self,
-    const GArray *ids, gpointer data)
-{
-  guint i;
-  ModemSMSService *sms = ring_text_channel_get_sms_service (self);
-
-  for (i = 0; i < ids->len; i++)
-    {
-      gpointer key = GUINT_TO_POINTER (g_array_index (ids, guint, i));
-      const char *token = g_hash_table_lookup (self->priv->incoming_tokens, key);
-
-      if (token)
-        {
-          modem_sms_acknowledge_incoming (sms, token);
-          g_hash_table_remove (self->priv->incoming_tokens, key);
-        }
-    }
-}
-
 
 #if nomore
 static void ring_text_channel_set_receive_timestamps(RingTextChannel *self,
@@ -232,10 +210,6 @@ ring_text_channel_constructed(GObject *object)
           0, NULL, 0, 0, ring_text_get_content_types ());
     }
 
-  priv->incoming_tokens = g_hash_table_new_full (g_direct_hash,
-      g_direct_equal, NULL, g_free);
-  g_signal_connect (self, "pending-messages-removed",
-      G_CALLBACK (ring_text_channel_pending_removed), NULL);
   tp_base_channel_register (base);
 }
 
@@ -314,7 +288,6 @@ ring_text_channel_finalize(GObject *object)
   while (!g_queue_is_empty(priv->sending))
     modem_request_cancel(g_queue_pop_head(priv->sending));
 
-  g_hash_table_destroy (priv->incoming_tokens);
   tp_message_mixin_finalize(object);
 
   ((GObjectClass *)ring_text_channel_parent_class)->finalize (object);
@@ -456,15 +429,6 @@ ring_text_base_channel_class_init (RingTextChannelClass *klass)
 static void
 ring_text_channel_destroy (RingTextChannel *self)
 {
-  GHashTableIter iter;
-  gpointer token;
-  ModemSMSService *sms = ring_text_channel_get_sms_service (self);
-
-  /* Destroy explicitly discards pending messages, unlike Close. */
-  g_hash_table_iter_init (&iter, self->priv->incoming_tokens);
-  while (g_hash_table_iter_next (&iter, NULL, &token))
-    modem_sms_acknowledge_incoming (sms, token);
-  g_hash_table_remove_all (self->priv->incoming_tokens);
   tp_message_mixin_clear ((gpointer)self);
 
   ring_text_channel_close (TP_BASE_CHANNEL (self));
@@ -912,9 +876,6 @@ ring_text_channel_receive_text (RingTextChannel *self,
   tp_message_set_string (msg, 1, "content", message);
 
   id = tp_message_mixin_take_received ((GObject *) self, msg);
-
-  g_hash_table_insert (self->priv->incoming_tokens, GUINT_TO_POINTER (id),
-      g_strdup (message_token));
 
   DEBUG("message mixin received with id=%u", id);
 }

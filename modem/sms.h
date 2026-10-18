@@ -52,10 +52,6 @@ struct _ModemSMSService
 
 GType modem_sms_service_get_type (void);
 
-void modem_sms_start_receiving (ModemSMSService *self);
-
-void modem_sms_acknowledge_incoming (ModemSMSService *, const char *token);
-
 /* TYPE MACROS */
 #define MODEM_TYPE_SMS_SERVICE \
   (modem_sms_service_get_type ())
@@ -126,6 +122,10 @@ gulong modem_sms_connect_to_deliver (ModemSMSService *self,
   ModemSMSDeliverHandler *user_function,
   gpointer user_data);
 #endif
+
+/* Called after attaching, and before removing, the manager message handlers. */
+void modem_sms_start_receiving (ModemSMSService *self);
+void modem_sms_stop_receiving (ModemSMSService *self);
 
 gulong modem_sms_connect_to_incoming_message (ModemSMSService *self,
     ModemSMSMessageHandler *handler,

@@ -416,6 +416,8 @@ ring_text_manager_disconnect (RingTextManager *self)
   RingTextManagerPrivate *priv = self->priv;
   ModemSMSService *sms = priv->sms_service;
 
+  if (sms)
+    modem_sms_stop_receiving (sms);
   ring_signal_disconnect (sms, &priv->signals.incoming_message);
   ring_signal_disconnect (sms, &priv->signals.immediate_message);
   ring_signal_disconnect (sms, &priv->signals.outgoing_sms_complete);
@@ -948,9 +950,7 @@ receive_text (RingTextManager *self,
               guint32 sms_class)
 {
   char const *sent;
-  const char *token;
-  char *generated_token = NULL;
-  gboolean valid_received;
+  char *token;
   gint64 message_sent = 0;
   gint64 message_received = (gint64) time(NULL);
 
@@ -960,17 +960,10 @@ receive_text (RingTextManager *self,
   if (!message_sent)
     message_sent = message_received;
 
-  token = tp_asv_get_string (info, "MessageToken");
-  if (!token)
-    token = generated_token = generate_token ();
-  {
-    gint64 received = tp_asv_get_int64 (info, "ReceivedTime", &valid_received);
-    if (valid_received)
-      message_received = received;
-  }
+  token = generate_token ();
   ring_text_channel_receive_text (channel,
       token, message, message_sent, message_received, sms_class);
-  g_free (generated_token);
+  g_free (token);
 }
 
 static void

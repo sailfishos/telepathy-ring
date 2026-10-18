@@ -27,10 +27,7 @@ test_modem_LDADD = \
 # This regression suite uses a private bus and never contacts a real modem.
 check_PROGRAMS = test-sms-receive
 test_sms_receive_SOURCES = test-sms-receive.c
-test_sms_receive_LDFLAGS = -Wl,--wrap=ring_connection_get_modem_interface
-test_sms_receive_LDADD = ../../src/libtpring.la \
-	../../ring-extensions/libtpextensions.a ../libmodem-glib.la \
-	@TP_LIBS@ @DBUS_LIBS@ @GLIB_LIBS@
+test_sms_receive_LDADD = ../libmodem-glib.la @TP_LIBS@ @DBUS_LIBS@ @GLIB_LIBS@
 
 check-local: check-sms-receive
 check-sms-receive: test-sms-receive
