@@ -88,6 +88,13 @@ enum
 struct _ModemSMSServicePrivate
 {
   time_t connected;             /* Timestamp when got connected */
+  GQueue incoming;
+  GHashTable *incoming_tokens;
+  guint incoming_idle;
+  guint incoming_retry;
+  guint ack_retry;
+  gboolean incoming_ready;
+  gboolean replay_pending;
 
   char *smsc;
   guint validity_period;
@@ -119,6 +126,242 @@ static void on_immediate_message (DBusGProxy *, char const *, GHashTable *, gpoi
 static void on_manager_message_removed (DBusGProxy *, char const *, gpointer);
 static void add_pending_message (char const *, GHashTable *, gpointer);
 
+/* Keep live signals until the manager has attached its message handlers. */
+typedef struct {
+  char *text;
+  GHashTable *info;
+  gboolean immediate;
+} IncomingMessage;
+
+enum { INCOMING_PENDING = 1, INCOMING_ACK_PENDING,
+       INCOMING_ACKNOWLEDGING, INCOMING_ACK_AGAIN, INCOMING_ACKNOWLEDGED };
+
+static void incoming_free (IncomingMessage *message)
+{
+  g_free (message->text);
+  g_hash_table_unref (message->info);
+  g_free (message);
+}
+
+static void incoming_dispatch (ModemSMSService *self)
+{
+  IncomingMessage *message;
+
+  while (self->priv->incoming_ready &&
+      (message = g_queue_pop_head (&self->priv->incoming)))
+    {
+      g_signal_emit (self, signals[message->immediate ?
+          SIGNAL_IMMEDIATE_MESSAGE : SIGNAL_INCOMING_MESSAGE], 0,
+          message->text, message->info);
+      incoming_free (message);
+    }
+}
+
+static void incoming_ack_send (ModemSMSService *self, const char *token);
+
+static void incoming_queue (ModemSMSService *self, const char *text,
+    GHashTable *info, gboolean immediate)
+{
+  GValue *value = g_hash_table_lookup (info, "MessageToken");
+  const char *token = value && G_VALUE_HOLDS_STRING (value) ?
+      g_value_get_string (value) : NULL;
+  IncomingMessage *message;
+
+  if (token)
+    {
+      guint state = GPOINTER_TO_UINT (g_hash_table_lookup (
+          self->priv->incoming_tokens, token));
+
+      if (state)
+        {
+          /* A network retransmission can recreate the retained oFono copy. */
+          if (state == INCOMING_ACKNOWLEDGED && self->priv->connected)
+            incoming_ack_send (self, token);
+          else if (state == INCOMING_ACKNOWLEDGING)
+            g_hash_table_replace (self->priv->incoming_tokens,
+                g_strdup (token), GUINT_TO_POINTER (INCOMING_ACK_AGAIN));
+          return;
+        }
+      g_hash_table_insert (self->priv->incoming_tokens, g_strdup (token),
+          GUINT_TO_POINTER (INCOMING_PENDING));
+    }
+  message = g_new0 (IncomingMessage, 1);
+  message->text = g_strdup (text);
+  message->info = g_hash_table_ref (info);
+  message->immediate = immediate;
+  g_queue_push_tail (&self->priv->incoming, message);
+  incoming_dispatch (self);
+}
+
+static GType incoming_array_type (void)
+{
+  return dbus_g_type_get_collection ("GPtrArray",
+      dbus_g_type_get_struct ("GValueArray", G_TYPE_STRING,
+          MODEM_TYPE_DBUS_DICT, G_TYPE_INVALID));
+}
+
+static gboolean incoming_replay (gpointer data);
+
+static void incoming_replay_reply (DBusGProxy *proxy, DBusGProxyCall *call,
+    gpointer data)
+{
+  ModemSMSService *self = data;
+  GPtrArray *array = NULL;
+  GError *error = NULL;
+  guint i;
+
+  self->priv->replay_pending = FALSE;
+  if (dbus_g_proxy_end_call (proxy, call, &error,
+      incoming_array_type (), &array, G_TYPE_INVALID))
+    {
+      if (self->priv->connected)
+        for (i = 0; i < array->len; i++)
+          {
+            GValueArray *entry = g_ptr_array_index (array, i);
+            GHashTable *info = g_value_get_boxed (entry->values + 1);
+            GValue *immediate = g_hash_table_lookup (info, "Immediate");
+
+            incoming_queue (self, g_value_get_string (entry->values), info,
+                immediate && G_VALUE_HOLDS_BOOLEAN (immediate) &&
+                g_value_get_boolean (immediate));
+          }
+      g_boxed_free (incoming_array_type (), array);
+    }
+  else
+    {
+      /* An older oFono still supplies the existing live signals. */
+      if (!g_error_matches (error, DBUS_GERROR, DBUS_GERROR_UNKNOWN_METHOD) &&
+          !dbus_g_error_has_name (error, DBUS_ERROR_UNKNOWN_METHOD) &&
+          self->priv->connected && !self->priv->incoming_retry)
+        {
+          g_warning ("Unable to recover incoming SMS: %s", error->message);
+          self->priv->incoming_retry = g_timeout_add_seconds (5,
+              incoming_replay, self);
+        }
+      g_clear_error (&error);
+    }
+}
+
+static gboolean incoming_replay (gpointer data)
+{
+  ModemSMSService *self = data;
+
+  self->priv->incoming_retry = 0;
+  if (self->priv->connected && !self->priv->replay_pending)
+    {
+      self->priv->replay_pending = TRUE;
+      dbus_g_proxy_begin_call (modem_oface_dbus_proxy (MODEM_OFACE (self)),
+          "GetIncomingMessages", incoming_replay_reply,
+          g_object_ref (self), g_object_unref, G_TYPE_INVALID);
+    }
+  return FALSE;
+}
+
+static gboolean incoming_ready (gpointer data)
+{
+  ModemSMSService *self = data;
+
+  self->priv->incoming_idle = 0;
+  self->priv->incoming_ready = TRUE;
+  incoming_dispatch (self);
+  incoming_replay (self);
+  return FALSE;
+}
+
+typedef struct {
+  ModemSMSService *service;
+  char *token;
+} IncomingAck;
+
+static void incoming_ack_free (gpointer data)
+{
+  IncomingAck *ack = data;
+
+  g_object_unref (ack->service);
+  g_free (ack->token);
+  g_free (ack);
+}
+
+static gboolean incoming_ack_retry (gpointer data);
+
+static void incoming_ack_reply (DBusGProxy *proxy, DBusGProxyCall *call,
+    gpointer data)
+{
+  IncomingAck *ack = data;
+  GError *error = NULL;
+
+  if (dbus_g_proxy_end_call (proxy, call, &error, G_TYPE_INVALID))
+    {
+      if (GPOINTER_TO_UINT (g_hash_table_lookup (
+          ack->service->priv->incoming_tokens, ack->token)) == INCOMING_ACK_AGAIN
+          && ack->service->priv->connected)
+        incoming_ack_send (ack->service, ack->token);
+      else
+        g_hash_table_replace (ack->service->priv->incoming_tokens,
+            g_strdup (ack->token), GUINT_TO_POINTER (INCOMING_ACKNOWLEDGED));
+    }
+  else
+    {
+      /* Keep the oFono copy on failure; replay keeps the same message token. */
+      g_warning ("Unable to acknowledge incoming SMS: %s", error->message);
+      g_hash_table_replace (ack->service->priv->incoming_tokens,
+          g_strdup (ack->token), GUINT_TO_POINTER (INCOMING_ACK_PENDING));
+      if (ack->service->priv->connected && !ack->service->priv->ack_retry)
+        ack->service->priv->ack_retry = g_timeout_add_seconds (5,
+            incoming_ack_retry, ack->service);
+      g_clear_error (&error);
+    }
+}
+
+static void incoming_ack_send (ModemSMSService *self, const char *token)
+{
+  IncomingAck *ack = g_new0 (IncomingAck, 1);
+
+  ack->service = g_object_ref (self);
+  ack->token = g_strdup (token);
+  g_hash_table_replace (self->priv->incoming_tokens, g_strdup (token),
+      GUINT_TO_POINTER (INCOMING_ACKNOWLEDGING));
+  dbus_g_proxy_begin_call (modem_oface_dbus_proxy (MODEM_OFACE (self)),
+      "AcknowledgeIncomingMessage", incoming_ack_reply, ack,
+      incoming_ack_free, G_TYPE_STRING, ack->token, G_TYPE_INVALID);
+}
+
+static gboolean incoming_ack_retry (gpointer data)
+{
+  ModemSMSService *self = data;
+  GList *tokens, *l;
+
+  self->priv->ack_retry = 0;
+  tokens = g_hash_table_get_keys (self->priv->incoming_tokens);
+  for (l = tokens; self->priv->connected && l; l = l->next)
+    if (GPOINTER_TO_UINT (g_hash_table_lookup (self->priv->incoming_tokens,
+        l->data)) == INCOMING_ACK_PENDING)
+      incoming_ack_send (self, l->data);
+  g_list_free (tokens);
+  return FALSE;
+}
+
+void modem_sms_acknowledge_incoming (ModemSMSService *self, const char *token)
+{
+  if (self && token &&
+      GPOINTER_TO_UINT (g_hash_table_lookup (self->priv->incoming_tokens,
+          token)) == INCOMING_PENDING)
+    {
+      g_hash_table_replace (self->priv->incoming_tokens, g_strdup (token),
+          GUINT_TO_POINTER (INCOMING_ACK_PENDING));
+      if (self->priv->connected)
+        incoming_ack_send (self, token);
+    }
+}
+
+void modem_sms_start_receiving (ModemSMSService *self)
+{
+  /* Called after the text manager has attached both message handlers. */
+  if (self->priv->connected && !self->priv->incoming_ready &&
+      !self->priv->incoming_idle)
+    self->priv->incoming_idle = g_idle_add (incoming_ready, self);
+}
+
 /* ------------------------------------------------------------------------ */
 /* GObject interface */
 
@@ -135,6 +378,9 @@ modem_sms_service_init (ModemSMSService *self)
       NULL, /* Message object stored in hash owns the key */
       g_object_unref);
 #endif
+
+  self->priv->incoming_tokens = g_hash_table_new_full (g_str_hash, g_str_equal,
+      g_free, NULL);
 
   self->priv->pending_outgoing = g_hash_table_new_full (g_str_hash, g_str_equal,
       NULL, /* Message object stored in hash owns the key */
@@ -262,6 +508,9 @@ modem_sms_service_finalize (GObject *object)
 #endif
 
   g_hash_table_destroy (priv->pending_outgoing);
+  g_hash_table_destroy (priv->incoming_tokens);
+  while (!g_queue_is_empty (&priv->incoming))
+    incoming_free (g_queue_pop_head (&priv->incoming));
 
   G_OBJECT_CLASS (modem_sms_service_parent_class)->finalize (object);
 }
@@ -383,6 +632,24 @@ modem_sms_service_disconnect (ModemOface *_self)
   ModemSMSService *self = MODEM_SMS_SERVICE (_self);
   ModemSMSServicePrivate *priv = self->priv;
   DBusGProxy *proxy = modem_oface_dbus_proxy (_self);
+
+  priv->connected = 0;
+  priv->incoming_ready = FALSE;
+  if (priv->incoming_idle)
+    {
+      g_source_remove (priv->incoming_idle);
+      priv->incoming_idle = 0;
+    }
+  if (priv->incoming_retry)
+    {
+      g_source_remove (priv->incoming_retry);
+      priv->incoming_retry = 0;
+    }
+  if (priv->ack_retry)
+    {
+      g_source_remove (priv->ack_retry);
+      priv->ack_retry = 0;
+    }
 
   if (priv->signals)
     {
@@ -903,41 +1170,17 @@ modem_sms_incoming_status_report (ModemSMSService *self,
 #endif
 
 static void
-on_immediate_message (DBusGProxy *proxy,
-                      char const *message,
-                      GHashTable *dict,
-                      gpointer _self)
+on_immediate_message (DBusGProxy *proxy, char const *message,
+    GHashTable *dict, gpointer data)
 {
-  ModemSMSService *self = MODEM_SMS_SERVICE (_self);
-  ModemSMSServicePrivate *priv = self->priv;
-
-  if (!priv->connected)
-    return;
-
-  DEBUG ("immediate = \"%50s\"%s", message, strlen (message) > 50 ? "..." : "");
-  dump_message_dict (dict);
-
-  g_signal_emit (self, signals[SIGNAL_IMMEDIATE_MESSAGE], 0,
-      message, dict);
+  incoming_queue (MODEM_SMS_SERVICE (data), message, dict, TRUE);
 }
 
 static void
-on_incoming_message (DBusGProxy *proxy,
-                     char const *message,
-                     GHashTable *dict,
-                     gpointer _self)
+on_incoming_message (DBusGProxy *proxy, char const *message,
+    GHashTable *dict, gpointer data)
 {
-  ModemSMSService *self = MODEM_SMS_SERVICE (_self);
-  ModemSMSServicePrivate *priv = self->priv;
-
-  if (!priv->connected)
-    return;
-
-  DEBUG ("incoming = \"%50s\"%s", message, strlen (message) > 50 ? "..." : "");
-  dump_message_dict (dict);
-
-  g_signal_emit (self, signals[SIGNAL_INCOMING_MESSAGE], 0,
-      message, dict);
+  incoming_queue (MODEM_SMS_SERVICE (data), message, dict, FALSE);
 }
 
 

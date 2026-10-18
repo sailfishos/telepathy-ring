@@ -52,6 +52,10 @@ struct _ModemSMSService
 
 GType modem_sms_service_get_type (void);
 
+void modem_sms_start_receiving (ModemSMSService *self);
+
+void modem_sms_acknowledge_incoming (ModemSMSService *, const char *token);
+
 /* TYPE MACROS */
 #define MODEM_TYPE_SMS_SERVICE \
   (modem_sms_service_get_type ())

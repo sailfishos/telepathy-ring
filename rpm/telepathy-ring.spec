@@ -61,6 +61,9 @@ mkdir m4 || true
 %reconfigure 
 %make_build
 
+%check
+make -C modem/tests check-sms-receive
+
 %install
 %make_install
 install -D -m0644 %{SOURCE1} \

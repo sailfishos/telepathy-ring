@@ -23,3 +23,18 @@ test_modem_LDADD = \
 	@TP_LIBS@ @DBUS_LIBS@ @GLIB_LIBS@ \
 	@CHECK_LIBS@
 	-lpthread
+
+# This regression suite uses a private bus and never contacts a real modem.
+check_PROGRAMS = test-sms-receive
+test_sms_receive_SOURCES = test-sms-receive.c
+test_sms_receive_LDFLAGS = -Wl,--wrap=ring_connection_get_modem_interface
+test_sms_receive_LDADD = ../../src/libtpring.la \
+	../../ring-extensions/libtpextensions.a ../libmodem-glib.la \
+	@TP_LIBS@ @DBUS_LIBS@ @GLIB_LIBS@
+
+check-local: check-sms-receive
+check-sms-receive: test-sms-receive
+	$(SHELL) $(top_srcdir)/tests/twisted/tools/with-session-bus.sh \
+		--session --also-for-system -- ./test-sms-receive
+
+.PHONY: check-sms-receive

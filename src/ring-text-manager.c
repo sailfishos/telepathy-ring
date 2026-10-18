@@ -407,6 +407,7 @@ ring_text_manager_connected (RingTextManager *self)
     modem_sms_connect_to_deliver (sms, on_sms_service_deliver, self);
 
 #endif
+  modem_sms_start_receiving (sms);
 }
 
 static void
@@ -947,7 +948,9 @@ receive_text (RingTextManager *self,
               guint32 sms_class)
 {
   char const *sent;
-  char *token;
+  const char *token;
+  char *generated_token = NULL;
+  gboolean valid_received;
   gint64 message_sent = 0;
   gint64 message_received = (gint64) time(NULL);
 
@@ -957,10 +960,17 @@ receive_text (RingTextManager *self,
   if (!message_sent)
     message_sent = message_received;
 
-  token = generate_token ();
+  token = tp_asv_get_string (info, "MessageToken");
+  if (!token)
+    token = generated_token = generate_token ();
+  {
+    gint64 received = tp_asv_get_int64 (info, "ReceivedTime", &valid_received);
+    if (valid_received)
+      message_received = received;
+  }
   ring_text_channel_receive_text (channel,
       token, message, message_sent, message_received, sms_class);
-  g_free (token);
+  g_free (generated_token);
 }
 
 static void
