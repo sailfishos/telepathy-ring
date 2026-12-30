@@ -117,7 +117,8 @@ static void modem_sms_incoming_deliver (ModemSMSService *self,
 static void on_incoming_message (DBusGProxy *, char const *, GHashTable *, gpointer);
 static void on_immediate_message (DBusGProxy *, char const *, GHashTable *, gpointer);
 static void on_manager_message_removed (DBusGProxy *, char const *, gpointer);
-static void add_pending_message (char const *, GHashTable *, gpointer);
+static void add_pending_message (ModemSMSService *, const char *,
+    const char *, gboolean);
 
 /* ------------------------------------------------------------------------ */
 /* GObject interface */
@@ -343,9 +344,10 @@ reply_to_sms_manager_get_messages (ModemOface *_self,
         {
           GValueArray *va = g_ptr_array_index (array, i);
           char const *path = g_value_get_boxed (va->values + 0);
-          GHashTable *properties = g_value_get_boxed (va->values + 1);
 
-          add_pending_message (path, properties, self);
+          DEBUG ("%s", path);
+          /* Restored messages have no destination or report preference. */
+          add_pending_message (self, path, "00000000000000000000", FALSE);
         }
     }
 
@@ -402,6 +404,8 @@ modem_sms_service_disconnect (ModemOface *_self)
   g_hash_table_remove_all (priv->received);
 #endif
 
+  /* A replacement service will track the same paths via GetMessages. */
+  g_hash_table_remove_all (priv->pending_outgoing);
   modem_oface_disconnect_properties (_self);
 }
 
@@ -649,7 +653,6 @@ on_manager_message_removed (DBusGProxy *proxy,
 	  return;
   }
 
-  ModemSMSMessage *message = MODEM_SMS_MESSAGE(obj);
   GValue srr = G_VALUE_INIT;
   g_value_init (&srr, G_TYPE_BOOLEAN);
   g_object_get_property(obj, "status_report_requested", &srr);
@@ -657,7 +660,6 @@ on_manager_message_removed (DBusGProxy *proxy,
   {
     /* No status report requested, remove message now from pending list */
     g_hash_table_remove (self->priv->pending_outgoing, (gpointer)token);
-    g_object_unref (message);
   }
 }
 
@@ -686,7 +688,6 @@ on_manager_message_status_report (DBusGProxy *proxy,
     return;
   }
 
-  ModemSMSMessage *message = MODEM_SMS_MESSAGE(obj);
   GValue srr = G_VALUE_INIT;
   g_value_init (&srr, G_TYPE_BOOLEAN);
   g_object_get_property(obj, "status_report_requested", &srr);
@@ -705,8 +706,8 @@ on_manager_message_status_report (DBusGProxy *proxy,
   g_signal_emit (self, signals[SIGNAL_STATUS_REPORT], 0, dest_string,
       token, delivered);
 
+  g_value_unset (&destination);
   g_hash_table_remove (self->priv->pending_outgoing, (gpointer)token);
-  g_object_unref (message);
 }
 
 static void
@@ -726,27 +727,21 @@ dump_message_dict (GHashTable *dict)
 }
 
 static void
-add_pending_message (char const *message_path,
-                     GHashTable *properties,
-                     gpointer user_data)
+add_pending_message (ModemSMSService *self,
+                     const char *path,
+                     const char *destination,
+                     gboolean request_report)
 {
-  ModemSMSService *self = MODEM_SMS_SERVICE (user_data);
-
-  DEBUG ("%s", message_path);
-  /*
-   * Some fields are not known when reading from oFono's TX queue. Use a
-   * destination address that is valid but unlikely to match an existing
-   * one, and don't wait for status reports.
-   */
-  gpointer message_object = g_object_new( MODEM_TYPE_SMS_MESSAGE,
-      "destination", "00000000000000000000",
-      "message_token", message_path,
+  ModemSMSMessage *message = g_object_new (MODEM_TYPE_SMS_MESSAGE,
+      "destination", destination,
+      "message_token", path,
       "message_service", self,
-      "status_report_requested", FALSE,
-      NULL );
+      "status_report_requested", request_report,
+      NULL);
 
-  g_hash_table_insert (self->priv->pending_outgoing, (gpointer)message_path,
-      g_object_ref (message_object));
+  /* The table owns the message, which owns its copy of the object path. */
+  g_hash_table_replace (self->priv->pending_outgoing, message->message_token,
+      message);
 }
 
 #if nomore
@@ -953,7 +948,7 @@ reply_to_send_message (DBusGProxy *proxy,
   ModemSMSService *self = modem_request_object (request);
   ModemSMSServiceSendReply *callback = modem_request_callback (request);
   gpointer user_data = modem_request_user_data (request);
-  char const *message_path = NULL;
+  char *message_path = NULL;
 
   GError *error = NULL;
 
@@ -970,19 +965,11 @@ reply_to_send_message (DBusGProxy *proxy,
     gboolean srr_bool = g_value_get_boolean(&srr);
     DEBUG("Status report requested for this message: %d", srr_bool);
 
-    gpointer message_object = g_object_new( MODEM_TYPE_SMS_MESSAGE,
-        "destination", destination,
-        "message_token", message_path,
-        "message_service", self,
-        "status_report_requested", srr_bool,
-        NULL );
-
-    g_hash_table_insert (self->priv->pending_outgoing, (gpointer)message_path,
-        g_object_ref (message_object));
-
+    add_pending_message (self, message_path, destination, srr_bool);
   }
 
   callback (self, request, message_path, error, user_data);
+  g_free (message_path);
 
   g_clear_error (&error);
 }
