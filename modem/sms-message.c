@@ -151,7 +151,12 @@ modem_sms_message_finalize (GObject *object)
   ModemSMSMessage *self = MODEM_SMS_MESSAGE (object);
   g_free (self->destination);
   g_free (self->message_token);
-  g_object_unref (self->message_proxy);
+  if (self->message_proxy)
+    {
+      dbus_g_proxy_disconnect_signal (self->message_proxy, "PropertyChanged",
+          G_CALLBACK (on_message_property_changed), self);
+      g_object_unref (self->message_proxy);
+    }
   G_OBJECT_CLASS (modem_sms_message_parent_class)->finalize (object);
 }
 
@@ -173,6 +178,7 @@ modem_sms_message_constructed (GObject *object)
     return;
   self->message_proxy = dbus_g_proxy_new_for_name (bus, OFONO_BUS_NAME,
       self->message_token, MODEM_OFACE_SMS_MESSAGE);
+  dbus_g_connection_unref (bus);
   if (!self->message_proxy)
     return;
   dbus_g_proxy_add_signal (self->message_proxy, "PropertyChanged", G_TYPE_STRING,
